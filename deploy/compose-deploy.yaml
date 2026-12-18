@@ -1,0 +1,5 @@
+# Install root-owned in /etc/wordsup/compose-deploy.yaml on the VPS.
+# CI uses this exact override with WORDSUP_IMAGE=words-up:ci.
+services:
+  app:
+    image: ${WORDSUP_IMAGE:-words-up:production}

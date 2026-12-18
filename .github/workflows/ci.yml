@@ -3,11 +3,12 @@ on:
   push:
     branches: [master]
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   group: verify-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -39,6 +40,37 @@ jobs:
         run: python3 scripts/check.py e2e
       - name: Build the deployable application image
         run: docker build -t words-up:ci .
+      - name: Verify the built image against disposable PostgreSQL
+        env:
+          WORDSUP_IMAGE: words-up:ci
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose -f compose.yaml -f deploy/compose-deploy.yaml --profile app up -d --no-build --pull never app
+          for attempt in {1..60}; do
+            if curl -fsS --max-time 3 http://127.0.0.1:8080/api/sets/public |
+              python3 -c 'import json,sys; assert isinstance(json.load(sys.stdin), list)' 2>/dev/null; then
+              echo "Image and PostgreSQL are responding"
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose -f compose.yaml -f deploy/compose-deploy.yaml --profile app logs --tail 100 app
+          exit 1
+      - name: Save tested Docker image
+        if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request' && vars.WORDSUP_DEPLOY_ENABLED == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker save words-up:ci | gzip -1 > wordsup-image.tar.gz
+      - name: Upload tested Docker image
+        if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request' && vars.WORDSUP_DEPLOY_ENABLED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: wordsup-image
+          path: wordsup-image.tar.gz
+          compression-level: 0
+          retention-days: 1
       - name: Upload failure diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
@@ -50,4 +82,42 @@ jobs:
           retention-days: 7
       - name: Stop test services
         if: always()
-        run: docker compose down -v
+        run: docker compose -f compose.yaml -f deploy/compose-deploy.yaml --profile app down -v
+
+  deploy:
+    needs: verify
+    if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request' && vars.WORDSUP_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wordsup-image
+      - name: Deploy tested image over restricted SSH
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq .object.sha)" != "$GITHUB_SHA" ]]; then
+            echo "A newer master commit exists; skipping stale deployment"
+            exit 0
+          fi
+          : "${VPS_HOST:?Missing VPS_HOST}" "${VPS_SSH_KEY:?Missing VPS_SSH_KEY}" "${VPS_KNOWN_HOSTS:?Missing VPS_KNOWN_HOSTS}"
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > ~/.ssh/wordsup_deploy
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > ~/.ssh/known_hosts
+          trap 'rm -f ~/.ssh/wordsup_deploy ~/.ssh/known_hosts' EXIT
+          ssh-keygen -y -P '' -f ~/.ssh/wordsup_deploy >/dev/null || {
+            echo "VPS_SSH_KEY is not a valid unencrypted private key"
+            exit 1
+          }
+          ssh -T -i ~/.ssh/wordsup_deploy -o IdentitiesOnly=yes \
+            -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 \
+            -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+            "wordsdeploy@$VPS_HOST" < wordsup-image.tar.gz
